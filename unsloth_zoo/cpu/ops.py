@@ -47,10 +47,11 @@ def _cpu_autocast_state():
         return torch.is_autocast_cpu_enabled(), torch.get_autocast_cpu_dtype()
 
 
-def _softmax_without_collapse(z, y, keep_logits = False):
+def _softmax_without_collapse(z, y, keep_logits = False, row_max = None):
     """Returns softmax(z) with target column zeroed, log p_t and shifted z_t, shifting z in place; sums other classes
-    apart from exp(0)=1, else p_t rounds to 1 past a ~16.6 lead (softmax collapse, arXiv 2610.31642)."""
-    z.sub_(z.amax(-1, keepdim = True))
+    apart from exp(0)=1, else p_t rounds to 1 past a ~16.6 lead (softmax collapse, arXiv 2610.31642). row_max is
+    z.amax(-1, keepdim = True) when the caller already has it."""
+    z.sub_(z.amax(-1, keepdim = True) if row_max is None else row_max)
     target = z.gather(-1, y)
     p = torch.exp(z) if keep_logits else z.exp_()
     others = p.scatter_(-1, y, 0.0).sum(-1, keepdim = True)
@@ -433,17 +434,36 @@ def _logprob_piece(hidden, weight, bias, targets, inv_t, softcap, logit_scale, w
     return log_probs, entropy
 
 
+# Row chunks whose log-prob pass skipped a unit scale / temperature multiply (tests and benchmarks read it).
+LOGPROB_FEWER_PASSES_ENGAGED = [0]
+
+
+def _logprob_fewer_passes():
+    """UNSLOTH_CPU_LOGPROB_FEWER_PASSES=0 restores the unit multiplies and the separate argmax pass."""
+    return os.environ.get("UNSLOTH_CPU_LOGPROB_FEWER_PASSES", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _is_one(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == 1.0
+
+
 def _transformed_logits(hidden, weight, bias, inv_t, softcap, logit_scale):
     """fp32 (hidden @ W.T + bias) * scale, soft-capped, / temperature, and d(final)/d(raw) (a scalar without a cap)."""
     logits = (hidden @ weight.t()).float()
     if bias is not None:
         logits = logits + bias.float()
-    logits = logits * logit_scale
+    # x * 1.0 is x bit for bit: skip the [rows, V] passes a unit scale or temperature would cost.
+    trim = _logprob_fewer_passes()
+    if not (trim and _is_one(logit_scale)):
+        logits = logits * logit_scale
     slope = logit_scale * inv_t
     if softcap is not None:
         capped = torch.tanh(logits / softcap)
         slope = (1 - capped * capped) * slope
         logits = capped * softcap
+    if trim and _is_one(inv_t):
+        LOGPROB_FEWER_PASSES_ENGAGED[0] += 1
+        return logits, slope
     return logits * inv_t, slope
 
 
@@ -466,9 +486,15 @@ class _ChunkedLogProbs(torch.autograd.Function):
             z, slope = _transformed_logits(hidden[start:end], weight, bias, inv_t, softcap, logit_scale)
             if mean is not None:
                 mean[start:end] = z.mean(-1)
+            row_max = None
             if top1 is not None:
-                top1[start:end] = z.argmax(-1) == targets[start:end]
-            p, log_p, target = _softmax_without_collapse(z, y, keep_logits = entropy is not None)
+                if _logprob_fewer_passes():
+                    # One max pass gives the softmax shift and the top-1 index (the first maximal one, as argmax).
+                    row_max, index = z.max(-1, keepdim = True)
+                    top1[start:end] = index.squeeze(-1) == targets[start:end]
+                else:
+                    top1[start:end] = z.argmax(-1) == targets[start:end]
+            p, log_p, target = _softmax_without_collapse(z, y, keep_logits = entropy is not None, row_max = row_max)
             log_probs[start:end] = log_p.squeeze(-1)
             p_target = torch.exp(log_p).squeeze(-1)  # p's target column is zero
             if entropy is not None:
