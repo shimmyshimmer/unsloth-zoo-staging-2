@@ -1955,15 +1955,10 @@ def _dequantized_fp8_table(weight, scale):
     return weight.detach().to(scale.dtype).mul_(scale.detach())
 
 
-def _is_low_bit_float(dtype):
-    return "float8_" in str(dtype) or "float4_" in str(dtype)
-
-
 def _model_dtype(model):
-    """model.dtype skipping scaled fp8 tables and float8 / float4 storage (an fp8 embed_tokens comes first)."""
+    """model.dtype skipping scaled fp8 tables (an fp8 embed_tokens is the first floating parameter)."""
     tables = {id(t) for m in model.modules() if (table := _scaled_fp8_table(m)) is not None for t in table}
-    return next((p.dtype for p in model.parameters()
-                 if p.is_floating_point() and id(p) not in tables and not _is_low_bit_float(p.dtype)),
+    return next((p.dtype for p in model.parameters() if p.is_floating_point() and id(p) not in tables),
                 getattr(model, "dtype", None))
 
 
