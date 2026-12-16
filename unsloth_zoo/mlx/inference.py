@@ -7711,8 +7711,7 @@ class _RoutedExperts:
         return plan
 
     def plain(self, block, x, native):
-        if (x.ndim != 3 or x.shape[:2] != (1, 1) or block.training
-                or "_unsloth_speculative_call" in block.__dict__):
+        if x.ndim != 3 or x.shape[:2] != (1, 1) or block.training:
             return None
         if self.plain_plan is not None and self._checked(self.plain_plan, block) is None:
             self.plain_plan, self.plain_built = None, False
@@ -7743,8 +7742,7 @@ class _RoutedExperts:
     def batch(self, block, x, native):
         # Batched decode rows [B, 1, H]: the verify-width kernels, checked against native at this shape.
         rows = x.shape[0]
-        if (x.ndim != 3 or x.shape[1] != 1 or not 1 < rows <= _BATCH_FUSED_ROWS or block.training
-                or "_unsloth_speculative_call" in block.__dict__):
+        if x.ndim != 3 or x.shape[1] != 1 or not 1 < rows <= _BATCH_FUSED_ROWS or block.training:
             return None
         plan = self._width_plan(block, rows, batched = True)
         if plan is None:
@@ -13419,14 +13417,16 @@ def _build_exact_verify_class(base, name, *cache_key):
         _VERIFY_STATE.verify_checks = {}
         _VERIFY_STATE.serving = bool(getattr(language_model, "_unsloth_verify_scopes", 0)
                                      and not language_model.training and _verify_bindings_intact(bindings))
-        _VERIFY_STATE.plain_decode = "_unsloth_speculative_call" not in language_model.__dict__
+        inputs = args[0] if args else kwargs.get("inputs")
         # The entry also runs decode steps: only a block some cache holds a speculative window for is taped.
-        _VERIFY_STATE.tapes = ([] if _VERIFY_STATE.serving and taped is not None
-                               and any(getattr(entry, "history_capacity", 0) for entry in kwargs.get("cache") or ())
+        windowed = any(getattr(entry, "history_capacity", 0) for entry in kwargs.get("cache") or ())
+        # A speculative call's single-token decode step takes the plain decode routes; its verify blocks keep theirs.
+        _VERIFY_STATE.plain_decode = ("_unsloth_speculative_call" not in language_model.__dict__
+                                      or (getattr(inputs, "ndim", 0) == 2 and inputs.shape[1] == 1 and not windowed))
+        _VERIFY_STATE.tapes = ([] if _VERIFY_STATE.serving and taped is not None and windowed
                                and _verify_bindings_intact(tape_bindings) else None)
         outer_fills, outer_held, outer_after, outer_step = (getattr(offload.STAGED_FILLS, name, True if name == "plain_step" else None)
                                                           for name in ("fills", "held", "submit_after", "plain_step"))
-        inputs = args[0] if args else kwargs.get("inputs")
         staged_rows = _staged_forward_rows(inputs)
         embeds = args[1] if len(args) > 1 else kwargs.get("inputs_embeds")
         submit_after = _staged_submit_window(_VERIFY_STATE.plain_decode and staged_rows == 1 and embeds is None)
@@ -13657,6 +13657,20 @@ def _build_exact_verify_class(base, name, *cache_key):
                 return output
 
             methods[entry] = tapped_entry
+    if tree_bindings is not None:
+        inner_layer = methods.get("_layer")
+
+        def narrowed_layer(self, layer, hidden, input_ids, *args):
+            # Each layer gets the whole block's ids, so past a sized tree's first layers (run while its size waits for the lattice) it takes only the rows it pays for.
+            if getattr(_VERIFY_STATE, "tree_head", None) is not None:
+                wide, hidden = input_ids.shape[1], _tree_head_rows(hidden, args[1])
+                if (rows := hidden.shape[1]) < wide:
+                    input_ids = input_ids[:, :rows]
+                    args = tuple(a[..., :rows] if isinstance(a, mx.array) and a.shape[-1] == wide else a for a in args)
+                    if (taps := getattr(_VERIFY_STATE, "layer_taps", None)) is not None:                        taps.hidden[:] = [h if h is None or h.shape[1] != wide else h[:, :rows] for h in taps.hidden]
+            return (inner_layer or base._layer)(self, layer, hidden, input_ids, *args)
+
+        methods["_layer"] = narrowed_layer
     if held_model is not None:
         methods["_model"] = held_model
     if getattr(base, "_ple", None) is not None and (held_model is not None or tree_bindings is not None):
