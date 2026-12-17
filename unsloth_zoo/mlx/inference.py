@@ -521,9 +521,7 @@ class _PackedMoEGateUp:
         group_size, bits, mode = self.metadata
         call = (self.gate, x, self.arrays["weight"], self.arrays["scales"], self.arrays.get("biases"), indices,
                 sorted_indices, group_size, bits, mode, None, token_rows)
-        result = _nax_int8_prefill_gather(*call)
-        if result is None:
-            result = _nax_sorted_gather(*call)
+        result = _nax_gather(*call)
         if result is None:
             result = mx.gather_qmm(
                 x if token_rows is None else x[token_rows],
@@ -546,11 +544,7 @@ class _PackedMoEGateUp:
             group_size, bits, mode = self.metadata
             call = (self.gate, x, self.arrays["weight"], self.arrays["scales"], self.arrays.get("biases"), indices,
                     sorted_indices, group_size, bits, mode, None, token_rows)
-            result = _nax_int8_prefill_gather(*call)
-            if result is not None:
-                x_gate, x_up = mx.split(result, 2, axis = -1)
-                return activation(x_up, x_gate)
-            result = _nax_sorted_gather(*call, swiglu = True, activation = activation)
+            result = _nax_gather(*call, swiglu = True, activation = activation)
             if result is not None:
                 return result
         x_gate, x_up = self.project(x, indices, sorted_indices, token_rows)
@@ -675,19 +669,27 @@ def _fused_moe_gate_up_class(original_class, projection_type, scatter_unsort, de
                     or (x.ndim == 3 and 1 < x.shape[1] <= decode_block)
                     or any(extra is not None for extra in (*args, *kwargs.values()))):
                 return original_class.__call__(self, x, indices, *args, **kwargs)
-            x = mx.expand_dims(x, (-2, -3))
-            do_sort = indices.size >= 64
-            idx = indices
-            inv_order = token_rows = None
-            if do_sort:   # `_gather_sort` inlined: projections read the token rows through `token_rows`
-                order = mx.argsort(indices.flatten())
-                inv_order = mx.argsort(order)
-                x, idx, token_rows = x.flatten(0, -3), indices.flatten()[order], order // indices.shape[-1]
-            x = self.down_proj(packed.project_activated(x, idx, do_sort, token_rows, self.activation), idx,
-                               sorted_indices = do_sort)
-            if do_sort:
-                x = scatter_unsort(x, inv_order, indices.shape)
-            return x.squeeze(-2)
+            single_token = (_INT8_PREFILL_CHECKS.set(False)
+                            if (_INT8_PREFILL_CHECKS.get() not in (None, False)
+                                and isinstance(x, mx.array) and x.ndim >= 3 and x.shape[-2] == 1)
+                            else None)
+            try:
+                x = mx.expand_dims(x, (-2, -3))
+                do_sort = indices.size >= 64
+                idx = indices
+                inv_order = token_rows = None
+                if do_sort:   # `_gather_sort` inlined: projections read the token rows through `token_rows`
+                    order = mx.argsort(indices.flatten())
+                    inv_order = _inverse_permutation(order)
+                    x, idx, token_rows = x.flatten(0, -3), indices.flatten()[order], order // indices.shape[-1]
+                x = self.down_proj(packed.project_activated(x, idx, do_sort, token_rows, self.activation), idx,
+                                   sorted_indices = do_sort)
+                if do_sort:
+                    x = scatter_unsort(x, inv_order, indices.shape)
+                return x.squeeze(-2)
+            finally:
+                if single_token is not None:
+                    _INT8_PREFILL_CHECKS.reset(single_token)
 
         def sorted_experts(self, x, indices):
             """Expert outputs in expert-sorted route order and the inverse order, or None for the native call."""
@@ -698,7 +700,7 @@ def _fused_moe_gate_up_class(original_class, projection_type, scatter_unsort, de
             order = mx.argsort(indices.flatten())
             x, idx, token_rows = mx.expand_dims(x, (-2, -3)).flatten(0, -3), indices.flatten()[order], order // indices.shape[-1]
             activated = packed.project_activated(x, idx, True, token_rows, self.activation)
-            inv_order = mx.argsort(order)
+            inv_order = _inverse_permutation(order)
             return self.down_proj(activated, idx, sorted_indices = True), inv_order
 
         _MOE_GATE_UP_CLASSES[key] = type(
@@ -709,6 +711,11 @@ def _fused_moe_gate_up_class(original_class, projection_type, scatter_unsort, de
         _MOE_GENERATED_BINDINGS[_MOE_GATE_UP_CLASSES[key]] = tuple(bindings)
     fused = _MOE_GATE_UP_CLASSES[key]
     return fused if _moe_generated_bindings(fused) is not None else None
+
+
+def _inverse_permutation(order):
+    # A scatter of the positions, not a second sort.
+    return mx.put_along_axis(mx.zeros_like(order), order, mx.arange(order.size, dtype = order.dtype), axis = 0)
 
 
 @contextmanager
@@ -2073,6 +2080,221 @@ def _qwen4_hc_mix(up, normed, streams, group):
         output_shapes = [(*up.shape[:-1], group)], output_dtypes = [up.dtype])[0]
 
 
+# The up projection and the mix in one pass over 64 rows x 16 coordinates of every stream, bit for bit with MLX's
+# unsplit NAX quantized matmul (same 16 x 32 x 16 steps in K order, FP32 accumulators) followed by the mix kernel.
+_QWEN4_HC_UP_MIX_SOURCE = """
+    static_assert(sizeof(T) == 2 && STREAMS * 16 == 64, "16-bit floats, a 64-column tile of four 16-column streams");
+    constexpr int KW = K * BITS / 32;
+    constexpr int KG = K / GS;
+    constexpr int LD = 72;
+    const int M = x_shape[0];
+    const int simd = int(simdgroup_index_in_threadgroup);
+    const int lane = int(thread_index_in_simdgroup);
+    const int row0 = int(threadgroup_position_in_grid.y) * 64;
+    const int g0 = int(threadgroup_position_in_grid.x) * 16;
+
+    // Each thread dequantizes 32 codes of one weight row per K step; tile row n is coordinate g0 + n % 16 of stream n / 16.
+    threadgroup T tgw[2 * 64 * LD];
+    const int wn = (simd * 32 + lane) >> 1;
+    const int wk = (lane & 1) * 32;
+    const ulong wrow = ulong(wn >> 4) * G + g0 + (wn & 15);
+    const device uint* wp = w + wrow * KW + wk * BITS / 32;
+    const device T* sp = scales + wrow * KG;
+    const device T* bp = biases + wrow * KG;
+    uint codes[BITS];
+    float wscale = 0.0f, wbias = 0.0f;
+    auto fetch = [&](int k) {
+        const device uint* p = wp + k * BITS / 32;
+        if (BITS % 4 == 0) {
+            const device packed_uint4* p4 = (const device packed_uint4*)p;
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < BITS / 4; ++i) {
+                const uint4 v = p4[i];
+                codes[i * 4 + 0] = v.x; codes[i * 4 + 1] = v.y;
+                codes[i * 4 + 2] = v.z; codes[i * 4 + 3] = v.w;
+            }
+        } else {
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < BITS; ++i) codes[i] = p[i];
+        }
+        const int g = (k + wk) / GS;
+        wscale = float(sp[g]);
+        wbias = float(bp[g]);
+    };
+    auto put = [&](int buffer) {
+        threadgroup T* dst = tgw + buffer * (64 * LD) + wn * LD + wk;
+        constexpr uint MASK = (1u << BITS) - 1u;
+        _Pragma("clang loop unroll(full)")
+        for (int v = 0; v < 4; ++v) {
+            vec<T, 8> vals;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 8; ++j) {
+                const int bit = (v * 8 + j) * BITS, widx = bit >> 5, sh = bit & 31;
+                uint q = (codes[widx] >> sh) & MASK;
+                if ((32 % BITS) != 0) {
+                    if (sh + BITS > 32) q |= (codes[widx + 1] << (32 - sh)) & MASK;
+                }
+                vals[j] = static_cast<T>(wscale * float(q) + wbias);
+            }
+            *(threadgroup vec<T, 8>*)(dst + v * 8) = vals;
+        }
+    };
+
+    // Each simdgroup multiplies 16 rows; rows past the tile read its last row and are never stored.
+    const int tile_rows = min(64, M - row0);
+    const int sm = 16 * simd;
+    const int rows = min(16, tile_rows - sm);
+    const short2 sc = mlx::steel::BaseNAXFrag::get_coord();
+    using frag_t = typename mlx::steel::BaseNAXFrag::template dtype_frag_t<T>;
+    const device T* xr[2];
+    vec<T, 4> nv[2][STREAMS];
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 2; ++i) {
+        const int r = row0 + min(sm + int(sc.y) + i * 8, tile_rows - 1);
+        xr[i] = x + ulong(r) * K + sc.x;
+        const device T* nrow = normed + ulong(r) * (STREAMS * G) + g0 + sc.x;
+        _Pragma("clang loop unroll(full)")
+        for (int h = 0; h < STREAMS; ++h) nv[i][h] = *(const device vec<T, 4>*)(nrow + h * G);
+    }
+    mlx::steel::NAXTile<float, 1, 4> acc;
+    acc.clear();
+    vec<T, 4> a_cur[4][2];
+    vec<T, 4> a_next[4][2];
+
+    fetch(0);
+    put(0);
+    if (rows > 0) {
+        _Pragma("clang loop unroll(full)")
+        for (int s = 0; s < 4; ++s) {
+            a_cur[s][0] = *(const device vec<T, 4>*)(xr[0] + s * 16);
+            a_cur[s][1] = *(const device vec<T, 4>*)(xr[1] + s * 16);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int k = 0, it = 0; k < K; k += 64, ++it) {
+        const bool more = k + 64 < K;
+        if (more) fetch(k + 64);
+        if (rows > 0) {
+            const int kn = more ? k + 64 : k;
+            _Pragma("clang loop unroll(full)")
+            for (int s = 0; s < 4; ++s) {
+                a_next[s][0] = *(const device vec<T, 4>*)(xr[0] + kn + s * 16);
+                a_next[s][1] = *(const device vec<T, 4>*)(xr[1] + kn + s * 16);
+            }
+            const threadgroup T* ws = tgw + (it & 1) * (64 * LD) + sc.y * LD + sc.x;
+            _Pragma("clang loop unroll(full)")
+            for (int s = 0; s < 4; ++s) {
+                frag_t a;
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < 4; ++c) {
+                    a[c] = a_cur[s][0][c];
+                    a[4 + c] = a_cur[s][1][c];
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 4; j += 2) {
+                    const threadgroup T* p0 = ws + (j * 16) * LD + s * 16;
+                    const threadgroup T* p1 = p0 + 16 * LD;
+                    frag_t b0, b1;
+                    _Pragma("clang loop unroll(full)")
+                    for (int h = 0; h < 2; ++h) {
+                        const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)(p0 + h * 8 * LD);
+                        const vec<T, 4> u1 = *(const threadgroup vec<T, 4>*)(p1 + h * 8 * LD);
+                        _Pragma("clang loop unroll(full)")
+                        for (int c = 0; c < 4; ++c) {
+                            b0[h * 4 + c] = u0[c];
+                            b1[h * 4 + c] = u1[c];
+                        }
+                    }
+                    mlx::steel::BaseNAXFrag::mma(acc.frag_at(0, j), acc.frag_at(0, j + 1), a,
+                                                 metal::bool_constant<false>{}, b0, b1, metal::bool_constant<true>{});
+                }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int s = 0; s < 4; ++s) {
+                a_cur[s][0] = a_next[s][0];
+                a_cur[s][1] = a_next[s][1];
+            }
+        }
+        if (more) put((it + 1) & 1);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (rows <= 0) return;
+    {
+        #pragma clang fp contract(off) reassociate(off)
+        // As the mix kernel: each stream's projection rounded to T, its gate times the normed stream with -0 as +0,
+        // summed from stream 0 in order, then times 1/n, every step in T.
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 2; ++i) {
+            const int r = sm + int(sc.y) + i * 8;
+            if (r >= tile_rows) continue;
+            vec<T, 4> total = vec<T, 4>(T(0));
+            _Pragma("clang loop unroll(full)")
+            for (int h = 0; h < STREAMS; ++h) {
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < 4; ++c) {
+                    const T u = static_cast<T>(acc.frag_at(0, h)[i * 4 + c]);
+                    const T gate = Sigmoid()(u);
+                    const T product = gate * nv[i][h][c];
+                    const T partial = (as_type<ushort>(product) == 0x8000u) ? T(0) : product;
+                    total[c] = h == 0 ? partial : T(partial + total[c]);
+                }
+            }
+            vec<T, 4> res;
+            _Pragma("clang loop unroll(full)")
+            for (int c = 0; c < 4; ++c) res[c] = total[c] * inv_n;
+            *(device vec<T, 4>*)(out + ulong(row0 + r) * G + g0 + sc.x) = res;
+        }
+    }
+"""
+
+
+@functools.cache
+def _qwen4_hc_up_mix_kernel():
+    header = nax._mlx_kernel_header("steel/gemm/nax.h")
+    unary = header and nax._mlx_kernel_header("unary_ops.h")
+    return unary and mx.fast.metal_kernel(
+        name = "unsloth_qwen4_hc_up_mix", input_names = ["x", "w", "scales", "biases", "normed", "inv_n"],
+        output_names = ["out"], header = header + unary, source = _QWEN4_HC_UP_MIX_SOURCE)
+
+
+def _qwen4_hc_up_mix_ok(up, down, x, streams, group, dtype):
+    """The (K, bits, group size) the fused up projection and mix specializes on, or None for the two-op path."""
+    width, rows = streams * group, _qwen4_rows(x)
+    if not (streams == 4 and group % 16 == 0 and x.ndim == 3 and x.shape[1] == rows
+            and _qwen4_hc_quant_ok(up, dtype) and _qwen4_hc_quant_ok(down, dtype) and down.weight.ndim == 2):
+        return None
+    K, gs = down.weight.shape[0], up.group_size
+    if (up.weight.dtype != mx.uint32 or up.weight.shape != (width, K * up.bits // 32) or up.scales.shape != (width, K // gs)
+            or up.biases.shape != up.scales.shape or K % max(64, gs)):
+        return None
+    # MLX runs a projection this wide on its unsplit NAX matmul once rows pass its vector limit and its split-K grids
+    # (at most 128 64-row tiles); the fused kernel repeats that matmul, so the call must take MLX's own route.
+    if (rows < 64 or (width // 64) * -(-rows // 64) <= 128 or prefill_route(up, rows) != "stock"
+            or not nax.nax_available() or _qwen4_hc_up_mix_kernel() is None):
+        return None
+    return K, up.bits, gs
+
+
+def _qwen4_hc_up_mix(up, x, normed, streams, group):
+    rows, K = _qwen4_rows(x), x.shape[-1]
+    return _qwen4_hc_up_mix_kernel()(
+        inputs = [x.reshape(rows, K), up.weight, up.scales, up.biases, normed.reshape(rows, streams * group),
+                  _qwen4_scalar(1.0 / streams, x.dtype)],
+        template = [("T", x.dtype), ("G", group), ("STREAMS", streams), ("GS", up.group_size), ("BITS", up.bits),
+                    ("K", K)],
+        grid = ((group // 16) * 128, -(-rows // 64), 1), threadgroup = (128, 1, 1),
+        output_shapes = [(*x.shape[:-1], group)], output_dtypes = [x.dtype])[0]
+
+
+def _qwen4_hc_mix_up(up, x, normed, streams, group, mix_streams, fuse):
+    if fuse:
+        return _qwen4_hc_up_mix(up, x, normed, streams, group)
+    up_out = up(x)
+    # The mix kernel is indexed by the 16-bit gate and does not broadcast.
+    return (_qwen4_hc_mix(up_out, normed, streams, group)
+            if up_out.dtype == normed.dtype and up_out.shape == normed.shape else mix_streams(up_out, normed))
+
+
 _QWEN4_HC_QDOT_HEADER = r"""
 template <int BITS>
 inline constexpr int q4_qmv_pf() { return (BITS == 3 || BITS == 5) ? 8 : (BITS == 6 ? 4 : 32 / BITS); }
@@ -2439,6 +2661,7 @@ def _qwen4_hc_read(module, x, native, pending = None):
             x = _qwen4_hc_write(x, branch, gate)
             pending = None
     has_write = pending is not None
+    fuse_up = _qwen4_hc_up_mix_ok(up, down, x, streams, group, dtype)
     native_call = (lambda: native(module, x + (pending[0][..., None, :] * pending[1][..., None]).reshape(*x.shape))
                    if has_write else native(module, x))
 
@@ -2447,29 +2670,22 @@ def _qwen4_hc_read(module, x, native, pending = None):
             outs = _qwen4_hc_norm_inject(x, norm.weight, group, streams, norm.eps, inject, pending)
             y_res, normed, inj_weights = outs if has_write else (x, *outs)
             activate, mix_streams, _ = language._qwen4_hyper_pointwise(streams, group)
-            up_out = up(activate(down(normed)))
-            mixed = (_qwen4_hc_mix(up_out, normed, streams, group)
-                     if up_out.dtype == normed.dtype and up_out.shape == normed.shape
-                     else mix_streams(up_out, normed))
+            mixed = _qwen4_hc_mix_up(up, activate(down(normed)), normed, streams, group, mix_streams, fuse_up is not None)
             return mixed, y_res, inj_weights
 
-        key = ("hyper-connection norm inject", streams, group, dtype, inject.bits, inject.group_size, has_write)
+        key = ("hyper-connection norm inject", streams, group, dtype, inject.bits, inject.group_size, has_write, fuse_up)
         return _qwen4_verified(key, fused, native_call, "hyper-connection norm inject")
 
     def fused():
         normed = _qwen4_hc_norm(x, norm.weight, group, norm.eps)
         activate, mix_streams, injection_gate = language._qwen4_hyper_pointwise(streams, group)
-        up_out = up(activate(down(normed)))
-        # The table is indexed by the 16-bit gate and the kernel does not broadcast.
-        mixed = (_qwen4_hc_mix(up_out, normed, streams, group)
-                 if up_out.dtype == normed.dtype and up_out.shape == normed.shape
-                 else mix_streams(up_out, normed))
+        mixed = _qwen4_hc_mix_up(up, activate(down(normed)), normed, streams, group, mix_streams, fuse_up is not None)
         if not combine:
             return mixed
         injection = language._row_invariant_quantized_projection(inject, normed)
         return mixed, x, injection_gate(injection)
 
-    key = ("hyper-connection read", streams, group, dtype, norm.weight.dtype, combine)
+    key = ("hyper-connection read", streams, group, dtype, norm.weight.dtype, combine, fuse_up)
     return _qwen4_verified(key, fused, lambda: native(module, x), "hyper-connection read")
 
 
@@ -9228,23 +9444,24 @@ _MOE_COMBINE_SOURCE = """
     for (uint lane = 0; lane < 8; ++lane) {
         acc = T(float(acc) + float(lanes[lane]));
     }
-    out[token * D + d] = acc;
+    T contribution = T(float(scale[token]) * float(shared[token * D + d]));
+    out[token * D + d] = T(float(acc) + float(contribution));
 """
 
 
 @functools.cache
 def _moe_combine_kernel():
-    return mx.fast.metal_kernel(name = "unsloth_moe_combine", input_names = ["y", "rows", "scores"],
+    return mx.fast.metal_kernel(name = "unsloth_moe_combine", input_names = ["y", "rows", "scores", "shared", "scale"],
                                 output_names = ["out"], source = _MOE_COMBINE_SOURCE)
 
 
-def _run_moe_combine(y, inv_order, scores):
+def _run_moe_combine(y, inv_order, scores, shared, scale):
     top_k, width = scores.shape[-1], y.shape[-1]
     tokens = scores.size // top_k
     return _moe_combine_kernel()(
-        inputs = [y, inv_order.astype(mx.uint32), scores],
+        inputs = [y, inv_order.astype(mx.uint32), scores, shared, scale],
         template = [("T", y.dtype), ("K", top_k), ("D", width)],
-        grid = (width, tokens, 1), threadgroup = (min(width, 64), 1, 1),
+        grid = (width, tokens, 1), threadgroup = (min(width, 256), 1, 1),
         output_shapes = [(*scores.shape[:-1], width)], output_dtypes = [y.dtype],
     )[0]
 
@@ -9260,7 +9477,11 @@ def _moe_combine_verified(dtype, top_k, width):
                             axis = -1).astype(dtype)
         inv_order = mx.random.permutation(routes, key = mx.random.key(tokens + 2)).astype(mx.uint32)
         native = (y[inv_order].reshape(1, tokens, top_k, width) * scores[..., None]).sum(axis = -2)
-        fused = _run_moe_combine(y, inv_order, scores)
+        shared = mx.random.normal(native.shape, key = mx.random.key(tokens + 3)).astype(dtype)
+        shared[..., 0] = -0.0
+        scale = mx.random.uniform(shape = (1, tokens, 1), key = mx.random.key(tokens + 4)).astype(dtype)
+        native = native + scale * shared
+        fused = _run_moe_combine(y, inv_order, scores, shared, scale)
         if not _settled(native.dtype == fused.dtype
                         and bool(mx.array_equal(native.view(mx.uint16), fused.view(mx.uint16)))):
             logger.warning("the fused MoE combine does not reproduce this MLX build's native rounding "
@@ -9269,10 +9490,12 @@ def _moe_combine_verified(dtype, top_k, width):
     return True
 
 
-def _fused_moe_combine(switch_mlp, x, inds, scores):
-    """The routed experts' weighted sum read from their sorted rows, or None for the native chain."""
+def _fused_moe_combine(switch_mlp, x, inds, scores, shared, scale):
     if (not callable(getattr(type(switch_mlp), "sorted_experts", None))
-            or scores.dtype not in _MOE_COMBINE_DTYPES or scores.shape != inds.shape):
+            or scores.dtype not in _MOE_COMBINE_DTYPES or scores.shape != inds.shape
+            or not isinstance(scale, mx.array) or not isinstance(shared, mx.array)
+            or scale.dtype != scores.dtype or shared.dtype != scores.dtype
+            or scale.shape != (*scores.shape[:-1], 1)):
         return None
     routed = switch_mlp.sorted_experts(x, inds)
     if routed is None:
@@ -9280,9 +9503,10 @@ def _fused_moe_combine(switch_mlp, x, inds, scores):
     y, inv_order = routed
     # The kernel indexes in 32 bits; MLX's own ops switch to 64-bit indexing past that.
     if (y.size > _MOE_COMBINE_MAX_ELEMENTS or y.dtype != scores.dtype
+            or shared.shape != (*scores.shape[:-1], y.shape[-1])
             or not _moe_combine_verified(y.dtype, scores.shape[-1], y.shape[-1])):
         return None
-    return _run_moe_combine(y, inv_order, scores)
+    return _run_moe_combine(y, inv_order, scores, shared, scale)
 
 
 def _qwen3_5_moe_call(native, scaled_shared, top_k_norm):
@@ -9329,9 +9553,10 @@ def _qwen3_5_moe_call(native, scaled_shared, top_k_norm):
             out = experts(self, x, inds, scores, shared_scale, shared_y)
             if out is not None:
                 return out
-        y = _fused_moe_combine(self.switch_mlp, x, inds, scores)
-        if y is None:
-            y = (self.switch_mlp(x, inds) * scores[..., None]).sum(axis = -2)
+        y = _fused_moe_combine(self.switch_mlp, x, inds, scores, shared_y, shared_scale)
+        if y is not None:
+            return y
+        y = (self.switch_mlp(x, inds) * scores[..., None]).sum(axis = -2)
         return y + shared_scale * shared_y
 
     return fused_call
@@ -9575,6 +9800,61 @@ _NAX_QMM_VERIFIED = {}
 _NAX_INT8_QMM_VERIFIED = {}
 _NAX_SORTED_GATHER_VERIFIED = {}
 _INT8_PREFILL_CHECKS = ContextVar("int8_prefill_checks", default = None)
+_CACHE_ONLY_TAIL = ContextVar("cache_only_tail", default = None)
+_CACHE_ONLY_CONTRACT = {
+    "mlx_vlm.models.qwen4_exp.language": {
+        "LanguageModel.__call__": "4d6b4f4dabbc76c7", "Qwen4ExpModel.__call__": "bb8b36bfca046961",
+        "Qwen4ExpDecoderLayer.__call__": "d723f8e559fc7d10", "Qwen4ExpAttention.__call__": "e77575e6c6882401"},
+    "mlx_vlm.models.qwen3_5.language": {"LanguageModel.__call__": "5e7ac0efd62be85a"}}
+
+
+class _CacheOnlyTail:
+    __slots__ = ("entry", "declined")
+
+    def __init__(self, entry):
+        self.entry, self.declined = entry, None
+
+
+def cache_only_tail_entry(model, cache):
+    """The cache entry of `model`'s final layer when that layer is a Qwen4-Exp QSA layer, whose K/V update is then the
+    forward's last cache write; else None."""
+    language = _loaded_module("mlx_vlm.models.qwen4_exp.language")
+    call = lambda module: getattr(type(module), "__call__", None)
+    inner = getattr(model, "model", None)
+    if (language is None or call(model) is not language.LanguageModel.__call__
+            or call(inner) is not language.Qwen4ExpModel.__call__ or type(cache) is not list
+            or not inner.layers or len(cache) != len(inner.layers) or any(entry is cache[-1] for entry in cache[:-1])
+            or _resolved_bindings(_CACHE_ONLY_CONTRACT, report = False) is None):
+        return None
+    # A layer calling its attention more than once (expert offload steps a wide call) writes the cache after it.
+    final = inner.layers[-1]
+    native = getattr(type(final), "_unsloth_qwen4_prefill_native", type(final))
+    if (native.__call__ is not language.Qwen4ExpDecoderLayer.__call__ or final.is_linear
+            or type(final) not in (native, _qwen4_layer_prefill_class(native))
+            or call(getattr(final, "self_attn", None)) is not language.Qwen4ExpAttention.__call__):
+        return None
+    return cache[-1]
+
+
+@contextmanager
+def cache_only_tail(entry):
+    """For a checked int8 prefill forward whose output reaches nothing but its cache: once the QSA layer owning `entry`
+    has attended, A8 is declined for the rest of the forward, so nothing checks (and so evaluates) the suffix nothing
+    keeps, and MLX prunes it. A None `entry` declares nothing, also for a forward nested in a declared one."""
+    tail = None if entry is None else _CacheOnlyTail(entry)
+    token = _CACHE_ONLY_TAIL.set(tail)
+    try:
+        yield
+    finally:
+        if tail is not None and tail.declined is not None:
+            _INT8_PREFILL_CHECKS.reset(tail.declined)
+        _CACHE_ONLY_TAIL.reset(token)
+
+
+def _cache_only_attended(cache):
+    tail = _CACHE_ONLY_TAIL.get()
+    if tail is not None and tail.entry is cache and tail.declined is None:
+        tail.declined = _INT8_PREFILL_CHECKS.set(False)
 
 
 _ONE_TOKEN_FORWARD = ContextVar("one_token_forward", default = False)
@@ -9899,14 +10179,40 @@ def _nax_qmm_eligible(supported, K, dtype, w, scales, biases, group_size, bits, 
             and scales.shape == (*w.shape[:-1], K // group_size) and biases.shape == scales.shape)
 
 
-def _nax_int8_quantized_sample(x, group_size, bits):
+def _nax_int8_quantized_sample(x, group_size, bits, rowwise = False, *, gather = False):
     M, K = x.shape
     rows = mx.array(sorted({round(i * (M - 1) / 31) for i in range(32)}))
+    x32 = x[rows].astype(mx.float32)
+    if rowwise or gather or bits == 8:
+        limit = mx.array(float("inf"), mx.float32)
+        if not gather and bits == 8:
+            act_k = nax._w8a8_qmm_kernels()[0]
+            tmpl = [("T", x.dtype), ("K", K), ("GS", group_size), ("ROWWISE", rowwise)]
+        else:
+            act_k = nax._qxa8_gather_kernels()[0]
+            tmpl = [("T", x.dtype), ("K", K), ("BITS", bits), ("GS", group_size), ("ROWWISE", rowwise)]
+        codes, step, _, _ = act_k(
+            inputs = [x[rows], limit], template = tmpl,
+            grid = (rows.shape[0] * 256, 1, 1), threadgroup = (256, 1, 1),
+            output_shapes = [(rows.shape[0], K), (rows.shape[0],) if rowwise else (K // group_size, rows.shape[0]),
+                             (K // group_size, rows.shape[0]), (rows.shape[0], 8)],
+            output_dtypes = [mx.int8, mx.float32, mx.int16, mx.bool_])
+        if gather and bits == 4:
+            codes = codes.reshape(-1, K // 16, 2, 2, 4).swapaxes(-1, -2).reshape(-1, K)
+        if rowwise:
+            rounded = codes.astype(mx.float32) * step[:, None]
+            finite = mx.isfinite(step)[:, None]
+            quant_ok = mx.all(~finite | (mx.abs(rounded - x32) <= step[:, None] * (0.5 + 2.0 ** -12)))
+            return rows, rounded, mx.abs(rounded), quant_ok
+        rounded = (codes.reshape(-1, K // group_size, group_size) * step.T[..., None]).reshape(-1, K)
+        finite = mx.isfinite(step.T)[..., None]
+        error = mx.abs(rounded - x32).reshape(-1, K // group_size, group_size)
+        quant_ok = mx.all(~finite | (error <= step.T[..., None] * (0.5 + 2.0 ** -12)))
+        return rows, rounded, mx.abs(rounded), quant_ok
     codes, step, *_ = nax._int8_quantize_activations(x[rows], group_size, bits)
     span = nax._int8_qmm_activation_group(group_size)
     if bits == 4:   # stored in the kernel's nibble order
         codes = codes.reshape(-1, K // 16, 2, 2, 4).swapaxes(-1, -2).reshape(-1, K)
-    x32 = x[rows].astype(mx.float32)
     rounded = (codes.reshape(-1, K // span, span) * step.T[..., None]).reshape(-1, K)
     finite = mx.isfinite(step.T)[..., None]
     error = mx.abs(rounded - x32).reshape(-1, K // span, span)
@@ -9914,7 +10220,8 @@ def _nax_int8_quantized_sample(x, group_size, bits):
     return rows, rounded, mx.abs(rounded), quant_ok
 
 
-def _nax_int8_qmm_agree_expr(x_dtype, rows, rounded, abs_rounded, w, scales, biases, group_size, bits, routed, indices = None):
+def _nax_int8_qmm_agree_expr(x_dtype, rows, rounded, abs_rounded, w, scales, biases, group_size, bits, routed, indices = None,
+                             swiglu = False):
     K = rounded.shape[-1]
     if indices is None:
         product = lambda a, s, b: mx.quantized_matmul(a, w, s, b, transpose = True, group_size = group_size,
@@ -9927,20 +10234,37 @@ def _nax_int8_qmm_agree_expr(x_dtype, rows, rounded, abs_rounded, w, scales, bia
     reference = product(rounded, scales32, biases32)
     magnitude = product(abs_rounded, mx.abs(scales32), mx.abs(biases32))
     got = routed[rows].astype(mx.float32)
-    bound = mx.finfo(x_dtype).eps * mx.abs(reference) + K * 2.0 ** -22 * magnitude
-    if bits == 8:   # centred codes against b + 128 * s cancel only to rounding, even where stock gives exactly 0
-        bound += 2.0 ** -15 * product(abs_rounded, mx.abs(scales32), mx.abs(biases32) + 256 * mx.abs(scales32))
+    if swiglu:
+        g_ref, u_ref = mx.split(reference, 2, axis = -1)
+        g_mag, u_mag = mx.split(magnitude, 2, axis = -1)
+        silu_g = g_ref * mx.sigmoid(g_ref)
+        reference = silu_g * u_ref
+        g_err, u_err = K * 2.0 ** -22 * g_mag, K * 2.0 ** -22 * u_mag
+        if bits == 8:
+            c_mag = 2.0 ** -15 * product(abs_rounded, mx.abs(scales32), mx.abs(biases32) + 256 * mx.abs(scales32))
+            gc, uc = mx.split(c_mag, 2, axis = -1)
+            g_err, u_err = g_err + gc, u_err + uc
+        bound = (mx.finfo(x_dtype).eps * mx.abs(reference) + 1.2 * mx.abs(u_ref) * g_err
+                 + mx.abs(silu_g) * u_err + 1.2 * g_err * u_err + 2.0 ** -16 * mx.abs(g_ref) * mx.abs(u_ref))
+    else:
+        bound = mx.finfo(x_dtype).eps * mx.abs(reference) + K * 2.0 ** -22 * magnitude
+        if bits == 8:   # centred codes against b + 128 * s cancel only to rounding, even where stock gives exactly 0
+            bound += 2.0 ** -15 * product(abs_rounded, mx.abs(scales32), mx.abs(biases32) + 256 * mx.abs(scales32))
     return mx.all((mx.abs(got - reference) <= bound) | (mx.isnan(got) & mx.isnan(reference)))
 
 
-def _nax_int8_qmm_matches_native(x, w, scales, biases, group_size, bits, routed, indices):
+def _nax_int8_qmm_matches_native(x, w, scales, biases, group_size, bits, routed, indices, swiglu = False, rowwise = None):
     """Whether rows spread over the call quantize to x within half a code step and the kernel matches
     stock's fp32 product of those rounded rows."""
-    rows, rounded, abs_rounded, quant_ok = _nax_int8_quantized_sample(x, group_size, bits)
+    use_rowwise = nax._int8_rowwise_default(indices is not None, bits, group_size, swiglu) if rowwise is None else rowwise
+    if not nax._int8_dtype_ok(x.dtype):
+        return False
+    rows, rounded, abs_rounded, quant_ok = _nax_int8_quantized_sample(
+        x, group_size, bits, rowwise = use_rowwise, gather = indices is not None)
     if not quant_ok.item():
         return False
     return bool(_nax_int8_qmm_agree_expr(x.dtype, rows, rounded, abs_rounded, w, scales, biases,
-                                         group_size, bits, routed, indices).item())
+                                         group_size, bits, routed, indices, swiglu = swiglu).item())
 
 
 def _checked_int8_result(result, *, checks = None):
@@ -9967,9 +10291,11 @@ def _int8_checks_pass(checks):
 
 
 def _nax_verified_int8_qmm(key, flat, w, scales, biases, group_size, bits, indices = None, token_rows = None,
-                           owner = None):
+                           owner = None, swiglu = False, act_cache_key = None):
     """With a packed `owner`, its tile, which conversion verified gives the stock kernel's bits, replaces the weight."""
     if _INT8_PREFILL_CHECKS.get() is False or _ONE_TOKEN_FORWARD.get():
+        return None
+    if not nax._int8_dtype_ok(flat.dtype):
         return None
     verdicts = _packing_cache(_NAX_INT8_QMM_VERIFIED)
     verified = verdicts.get(key)
@@ -9982,12 +10308,20 @@ def _nax_verified_int8_qmm(key, flat, w, scales, biases, group_size, bits, indic
             return None
         ready = vars(owner).get("_unsloth_repacked_int8_ready")
         bounded = ready is not None and ready[1]
-        routed = repack.repacked_prefill_qmm("int8", group_size, bits = bits, check_finite = not bounded,
-                                          bounded = bounded)(flat, owner.repacked)
+        opts_tok = nax._W8A8_CALL_OPTS.set((None, act_cache_key)) if act_cache_key is not None else None
+        try:
+            routed = repack.repacked_prefill_qmm("int8", group_size, bits = bits, check_finite = not bounded,
+                                                 bounded = bounded)(flat, owner.repacked)
+        finally:
+            if opts_tok is not None:
+                nax._W8A8_CALL_OPTS.reset(opts_tok)
         if ready is not None:
             return routed
     elif indices is None:
-        routed = nax.int8_qmm(flat, w, scales, biases, bits, fallback = False)
+        routed = nax.int8_qmm(flat, w, scales, biases, bits, fallback = False, act_cache_key = act_cache_key)
+    elif swiglu:
+        routed = nax.int8_gather_qmm(flat, w, scales, biases, indices, bits, token_rows, fallback = False,
+                                     swiglu = True)
     else:
         routed = nax.int8_gather_qmm(flat, w, scales, biases, indices, bits, token_rows, fallback = False)
     if routed is None:
@@ -10002,8 +10336,8 @@ def _nax_verified_int8_qmm(key, flat, w, scales, biases, group_size, bits, indic
             if deferred is not None and len(pending) > deferred and not _int8_checks_pass(pending[deferred:]):
                 del pending[deferred:]
                 return None
-            verified = _settled(_nax_int8_qmm_matches_native(rows, w, scales, biases, group_size, bits, routed,
-                                                             indices))
+            verified = _settled(_nax_int8_qmm_matches_native(
+                rows, w, scales, biases, group_size, bits, routed, indices, swiglu = swiglu))
         except (RuntimeError, ValueError) as error:
             _unless_failed_buffer(error)
             return None  # inside a function transformation, which cannot evaluate; checked later
@@ -10019,11 +10353,14 @@ def _nax_verified_int8_qmm(key, flat, w, scales, biases, group_size, bits, indic
 def _nax_int8_prefill_dense(module, x, bindings):
     """The int8-activation kernel's result for this dense call, or None when it takes the native call."""
     low = getattr(module, "_unsloth_nax_int8_prefill_rows", 0)
-    if not low or not isinstance(x, mx.array) or x.ndim < 2 or not x.shape[-1] or x.size // x.shape[-1] < low:
+    if (not low or not isinstance(x, mx.array) or x.ndim < 2 or not x.shape[-1]
+            or (x.ndim >= 3 and x.shape[-2] == 1) or x.size // x.shape[-1] < low):
         return None
     if module.training or not _bindings_intact(bindings):
         return None
     owner = module if isinstance(module, repack.RepackedLinear) else None
+    if not nax._int8_dtype_ok(x.dtype):
+        return None
     if owner is not None:
         N, K = module.logical_shape
         if (not repack.repacked_int8_ready(owner)
@@ -10039,7 +10376,8 @@ def _nax_int8_prefill_dense(module, x, bindings):
             return None
         N, K = w.shape[0], x.shape[-1]
     routed = _nax_verified_int8_qmm(("dense", N, K, module.group_size, module.bits, x.dtype), x.reshape(-1, K),
-                                    w, scales, biases, module.group_size, module.bits, owner = owner)
+                                    w, scales, biases, module.group_size, module.bits, owner = owner,
+                                    act_cache_key = x)
     return None if routed is None else routed.reshape(*x.shape[:-1], N)
 
 
@@ -10071,22 +10409,61 @@ def _nax_gather_rows(owner, flag, x, w, indices, sorted_indices, bindings, token
     return T
 
 
+_A16_TRIED = object()
+
+
 def _nax_int8_prefill_gather(owner, x, w, scales, biases, indices, sorted_indices, group_size, bits, mode, bindings,
-                     token_rows = None):
+                     token_rows = None, *, swiglu = False):
     """The gathered int8 kernel's result for x of shape [T, 1, K] sorted by expert, or None for the
     native call. `owner` enabled the route; `w` may pack several projections. With `token_rows`, x
     holds one row per token and sorted row i is `x[token_rows[i]]`."""
     T = _nax_gather_rows(owner, "_unsloth_nax_int8_prefill", x, w, indices, sorted_indices, bindings, token_rows)
-    if not T or not _nax_qmm_eligible(nax.int8_qmm_supported, x.shape[-1], x.dtype, w, scales, biases, group_size,
-                                      bits, mode):
+    if (not T or not nax._int8_dtype_ok(x.dtype)
+            or not _nax_qmm_eligible(nax.int8_qmm_supported, x.shape[-1], x.dtype, w, scales, biases, group_size,
+                                     bits, mode)):
         return None
     (E, N, _), K = w.shape, x.shape[-1]
+    a16_tried = False
+    if (not nax.int8_gather_beats_a16(N, K, bits, token_rows is not None)
+            and getattr(owner, "_unsloth_nax_sorted_gather", False)
+            and nax.sorted_gather_qmm_supported(N, K, group_size, bits, mode)
+            and (token_rows is None or token_rows.dtype in (mx.uint32, mx.int32))):
+        a16_low, a16_high = nax.sorted_gather_row_range(E, bits)
+        if a16_low <= T <= a16_high:
+            a16_key = _nax_sorted_gather_key(E, N, K, group_size, bits, x.dtype, token_rows, False, T)
+            a16_ok = _NAX_SORTED_GATHER_VERIFIED.get(a16_key)
+            if a16_ok is True:
+                return None
+            if a16_ok is None and not swiglu:
+                a16_tried = True
+                a16 = _nax_sorted_gather(owner, x, w, scales, biases, indices, sorted_indices, group_size, bits, mode,
+                                         bindings, token_rows)
+                if a16 is not None:
+                    return a16
     low = nax.int8_prefill_expert_min_rows(E, bits, token_rows is not None)
     if not low or T < low:
+        return _A16_TRIED if a16_tried else None
+    fuse_swiglu = swiglu
+    key = ("gather", E, N, K, group_size, bits, x.dtype, token_rows is not None, fuse_swiglu)
+    routed = _nax_verified_int8_qmm(key, x.reshape(-1, K), w, scales, biases, group_size, bits, indices, token_rows,
+                                    swiglu = fuse_swiglu)
+    return (_A16_TRIED if a16_tried else None) if routed is None else routed.reshape(T, 1, N // 2 if fuse_swiglu else N)
+
+
+def _nax_gather(owner, x, w, scales, biases, indices, sorted_indices, group_size, bits, mode, bindings,
+                token_rows = None, *, swiglu = False, activation = None):
+    routed = _nax_int8_prefill_gather(owner, x, w, scales, biases, indices, sorted_indices, group_size, bits, mode,
+                                      bindings, token_rows, swiglu = swiglu)
+    if routed is _A16_TRIED:
         return None
-    routed = _nax_verified_int8_qmm(("gather", E, N, K, group_size, bits, x.dtype, token_rows is not None),
-                                    x.reshape(-1, K), w, scales, biases, group_size, bits, indices, token_rows)
-    return None if routed is None else routed.reshape(T, 1, N)
+    if routed is not None:
+        return routed
+    return _nax_sorted_gather(owner, x, w, scales, biases, indices, sorted_indices, group_size, bits, mode, bindings,
+                              token_rows, swiglu = swiglu, activation = activation)
+
+
+def _nax_sorted_gather_key(E, N, K, group_size, bits, dtype, token_rows, swiglu, T):
+    return (E, N, K, group_size, bits, dtype, token_rows is not None, swiglu, nax._sorted_gather_tile_rows(K, T, E))
 
 
 def _nax_sorted_gather(owner, x, w, scales, biases, indices, sorted_indices, group_size, bits, mode, bindings,
@@ -10102,7 +10479,7 @@ def _nax_sorted_gather(owner, x, w, scales, biases, indices, sorted_indices, gro
     low, high = nax.sorted_gather_row_range(E, bits)
     if not low <= T <= high or (token_rows is not None and token_rows.dtype not in (mx.uint32, mx.int32)):
         return None
-    key = (E, N, K, group_size, bits, x.dtype, token_rows is not None, swiglu)
+    key = _nax_sorted_gather_key(E, N, K, group_size, bits, x.dtype, token_rows, swiglu, T)
     verified = _NAX_SORTED_GATHER_VERIFIED.get(key)
     if verified is False:
         return None
@@ -10205,9 +10582,7 @@ def _nax_switch_class(base, call, path):
     def switch(self, x, indices, sorted_indices = False):
         call = (self, x, self.get("weight"), self.get("scales"), self.get("biases"), indices, sorted_indices,
                 self.group_size, self.bits, self.mode, bindings)
-        routed = _nax_int8_prefill_gather(*call)
-        if routed is None:
-            routed = _nax_sorted_gather(*call)
+        routed = _nax_gather(*call)
         if routed is None:
             return base.__call__(self, x, indices, sorted_indices = sorted_indices)
         return routed + mx.expand_dims(self["bias"][indices], -2) if "bias" in self else routed
@@ -10305,9 +10680,9 @@ def _nax_int8_prefill_route(module, classes, switches, packed_experts):
     with repack.read_repacked(module) as owner:
         if owner is not None:
             N, K = owner.logical_shape
-            if (owner.dtype in _HALF and nn.QuantizedLinear in classes and repack.repacked_int8_ready(owner)
+            if (nax._int8_dtype_ok(owner.dtype) and nn.QuantizedLinear in classes and repack.repacked_int8_ready(owner)
                     and nax.int8_qmm_supported(N, K, owner.group_size, owner.bits, owner.mode)):
-                return nax.int8_prefill_min_rows(N, K)
+                return nax.int8_prefill_dense_min_rows(N, K, owner.bits, owner.group_size)
             return 0
     base = _native_type(module)
     dense = base is nn.QuantizedLinear and base in classes
@@ -10318,11 +10693,12 @@ def _nax_int8_prefill_route(module, classes, switches, packed_experts):
         return 0
     N, K = w.shape[-2], w.shape[-1] * 32 // module.bits
     dtype = getattr(scales, "dtype", None)
-    if not _nax_qmm_eligible(nax.int8_qmm_supported, K, dtype, w, scales, biases, module.group_size, module.bits,
-                             module.mode):
+    if (not _nax_qmm_eligible(nax.int8_qmm_supported, K, dtype, w, scales, biases, module.group_size, module.bits,
+                              module.mode)
+            or not nax._int8_dtype_ok(dtype)):
         return 0
     if dense:
-        return nax.int8_prefill_min_rows(N, K)
+        return nax.int8_prefill_dense_min_rows(N, K, module.bits, module.group_size)
     E, bits = w.shape[0], module.bits
     return bool(nax.int8_prefill_expert_min_rows(E, bits)
                 or id(module) in packed_experts and nax.int8_prefill_expert_min_rows(E, bits, True))
@@ -10394,14 +10770,14 @@ def int8_prefill_checkpoint_available(model_dir):
         prefix = name.removesuffix(".scales")
         weight = tensors.get(f"{prefix}.weight")
         layer = layer_quantization(prefix)
-        if weight is None or not isinstance(layer, dict) or scales["dtype"] not in ("BF16", "F16"):
+        if weight is None or not isinstance(layer, dict) or scales["dtype"] != "BF16":
             continue
-        bits, shape = layer.get("bits", 4), weight["shape"]
+        bits, group_size, shape = layer.get("bits", 4), layer.get("group_size", 64), weight["shape"]
         N, K = shape[-2], shape[-1] * 32 // bits
-        if not nax.int8_qmm_supported(N, K, layer.get("group_size", 64), bits, layer.get("mode", "affine")):
+        if not nax.int8_qmm_supported(N, K, group_size, bits, layer.get("mode", "affine")):
             continue
         if len(shape) == 2:
-            projections += bool(nax.int8_prefill_min_rows(N, K))
+            projections += bool(nax.int8_prefill_dense_min_rows(N, K, bits, group_size))
         else:
             projections += bool(nax.int8_prefill_expert_min_rows(shape[0], bits)
                                 or nax.int8_prefill_expert_min_rows(shape[0], bits, True))
@@ -10840,8 +11216,9 @@ def prefill_route(module, rows):
             N, K, dtype = w.shape[0], scales.shape[-1] * module.group_size, scales.dtype
             codes, bias = w.dtype, getattr(module.get("biases"), "dtype", None)
     low = getattr(module, "_unsloth_nax_int8_prefill_rows", 0)
-    if _INT8_PREFILL_CHECKS.get() is not False and low and rows >= low and int8_ready and _NAX_INT8_QMM_VERIFIED.get(
-            ("dense", N, K, module.group_size, module.bits, dtype)) is not False:
+    if (_INT8_PREFILL_CHECKS.get() is not False and low and rows >= low and int8_ready
+            and nax._int8_dtype_ok(dtype)
+            and _NAX_INT8_QMM_VERIFIED.get(("dense", N, K, module.group_size, module.bits, dtype)) is not False):
         return "int8"
     if not d.get("_unsloth_dense_qmm_scopes"):
         return "compact" if isinstance(module, repack.RepackedRecordLinear) else "stock"
@@ -18855,6 +19232,15 @@ _QSA_PREFILL_CONTRACT = {
 def _qsa_prefill_route(native, bindings, plan_of, indexed, routes):
     def dispatch_qsa_attention(queries, keys, values, block_indices, query_ends, *, cache, scale, block_size,
                                causal, mask, mask_factory, allow_sparse_decode = False):
+        # Reached after this layer's indexer and K/V cache updates.
+        output = attend(queries, keys, values, block_indices, query_ends, cache = cache, scale = scale,
+                        block_size = block_size, causal = causal, mask = mask, mask_factory = mask_factory,
+                        allow_sparse_decode = allow_sparse_decode)
+        _cache_only_attended(cache)
+        return output
+
+    def attend(queries, keys, values, block_indices, query_ends, *, cache, scale, block_size,
+               causal, mask, mask_factory, allow_sparse_decode):
         from .utils import mlx_training_patches_active  # training takes native, the training wrapper once installed
         if (not mlx_training_patches_active() and _bindings_intact(bindings)
                 and plan_of(queries, keys, values, block_indices, query_ends, block_size = block_size, causal = causal,
@@ -20795,9 +21181,11 @@ def _warm_qmv_rows(model):
 
 _MOE_PACK_MRO = _PackedMoEGateUp.__mro__
 _MOE_PACK_METHODS = {name: fn for name, fn in vars(_PackedMoEGateUp).items() if isinstance(fn, FunctionType)}
+# The methods dispatch through _nax_gather, so the globals it reads are bound too.
+_MOE_PACK_FUNCTIONS = (*_MOE_PACK_METHODS.values(), _nax_gather)
 _MOE_PACK_BINDINGS = _moe_dispatch_bindings((_PackedMoEGateUp,),
     (*_moe_dispatch_bindings.__defaults__[0], *_MOE_PACK_METHODS,
-     *(name for fn in _MOE_PACK_METHODS.values() for name in fn.__code__.co_names)))
+     *(name for fn in _MOE_PACK_FUNCTIONS for name in fn.__code__.co_names)))
 _MOE_PACK_BINDINGS += tuple({(id(fn.__globals__), name): (fn.__globals__, name, fn.__globals__[name])
-                            for fn in _MOE_PACK_METHODS.values() for name in fn.__code__.co_names
+                            for fn in _MOE_PACK_FUNCTIONS for name in fn.__code__.co_names
                             if name in fn.__globals__}.values())

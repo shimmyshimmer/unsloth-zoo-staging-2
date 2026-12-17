@@ -2974,42 +2974,101 @@ def _queued_tokens_left(sequence) -> int:
     return len(sequence[1]) if embeds is None else int(embeds.shape[1])
 
 
-def _checked_int8_prefill(model, *args, cache, **kwargs):
+def _checked_int8_cache_state(cache):
     import mlx.core as mx
     from mlx.utils import tree_map
-    from mlx_vlm.models.cache import ArraysCache, BatchKVCache, KVCache
-    from .inference import _INT8_PREFILL_CHECKS, _int8_checks_pass
+    from mlx_vlm.models.cache import ArraysCache, BatchKVCache, KVCache, QuantizedKVCache
+    from .inference import _loaded_module
 
-    if type(cache) is not list or any(type(entry) not in (ArraysCache, BatchKVCache, KVCache)
-                                      or getattr(entry, "is_speculating", False) for entry in cache):
-        return model(*args, cache=cache, **kwargs)
+    if type(cache) is not list:
+        return None
+    qwen4 = _loaded_module("mlx_vlm.models.qwen4_exp.language")
+    qsa_kv = getattr(qwen4, "QSAKVCache", None)
+    qsa_qkv = getattr(qwen4, "QSAQuantizedKVCache", None)
+    qsa_batch = getattr(qwen4, "BatchQSAKVCache", None)
+    kv_types = tuple(t for t in (BatchKVCache, KVCache, QuantizedKVCache, qsa_kv, qsa_qkv) if t is not None)
+    copy = lambda value: mx.array(value) if isinstance(value, mx.array) else value
+    state = []
+    for entry in cache:
+        if getattr(entry, "is_speculating", False):
+            return None
+        entry_type = type(entry)
+        if entry_type is ArraysCache:
+            state.append((entry, tree_map(copy, vars(entry))))
+        elif entry_type in kv_types:
+            state.append((entry, tree_map(copy, {k: v for k, v in vars(entry).items() if k not in ("keys", "values")})))
+        elif qsa_batch is not None and entry_type is qsa_batch and type(getattr(entry, "kv_cache", None)) in kv_types:
+            inner = entry.kv_cache
+            state.append((entry, tree_map(copy, {k: v for k, v in vars(entry).items() if k != "kv_cache"})))
+            state.append((inner, tree_map(copy, {k: v for k, v in vars(inner).items() if k not in ("keys", "values")})))
+        else:
+            return None
+    return state
+
+
+def _checked_int8_prefill(model, cache_only, /, *args, cache, **kwargs):
+    """`cache_only`: the caller keeps nothing of this forward but its cache, so work past the last cache update need not
+    pass the checks. Positional so that no model kwarg can collide with it."""
+    from .inference import _INT8_PREFILL_CHECKS, _int8_checks_pass, cache_only_tail, cache_only_tail_entry
+    from .nax import _W8A8_ACT_CACHE
+
+    state = _checked_int8_cache_state(cache)
+    if state is None:
+        with cache_only_tail(None):
+            return model(*args, cache=cache, **kwargs)
+    entry = cache_only_tail_entry(model._target if type(model) is _ForwardWidth else model, cache) if cache_only else None
     original = tuple(cache)
-    # KV writes append past the cursor. Only recurrent caches replace the committed state.
-    state = [tree_map(lambda value: mx.array(value) if isinstance(value, mx.array) else value,
-                      vars(entry) if type(entry) is ArraysCache else
-                      {key: value for key, value in vars(entry).items() if key not in ("keys", "values")})
-             for entry in original]
     checks = []
     accepted = False
     token = _INT8_PREFILL_CHECKS.set(checks)
+    cache_token = _W8A8_ACT_CACHE.set([None])
     try:
-        output = model(*args, cache=cache, **kwargs)
+        with cache_only_tail(entry):
+            output = model(*args, cache=cache, **kwargs)
         accepted = not checks or _int8_checks_pass(checks)
         if accepted:
             return output
     finally:
+        _W8A8_ACT_CACHE.reset(cache_token)
         _INT8_PREFILL_CHECKS.reset(token)
         if not accepted:
             cache[:] = original
-            for entry, fields in zip(original, state):
-                entry.__dict__.update(fields)
+            for target, fields in state:
+                target.__dict__.update(fields)
 
     del output, checks
     token = _INT8_PREFILL_CHECKS.set(False)
     try:
-        return model(*args, cache=cache, **kwargs)
+        with cache_only_tail(None):
+            return model(*args, cache=cache, **kwargs)
     finally:
         _INT8_PREFILL_CHECKS.reset(token)
+
+
+_CACHE_ONLY_STEP_CONTRACT = {"mlx_vlm.generate.ar": {"PromptProcessingBatch.prompt_step": "09adc871ae3fc44f"},
+                             "mlx_vlm.speculative.utils": {"SpeculativePrefill.append": "100db78da92c9911"}}
+
+
+def _cache_only_step(batch, base) -> bool:
+    """Whether this prompt step keeps nothing of its forward but the cache: mlx-vlm's step keeps an output only for a
+    drafter's prefill capture or a right-padded row's logits, and with one row neither is asked for, nor any layer tap."""
+    from .inference import _live_tap_request, _loaded_module, _resolved_bindings
+
+    batch_module, utils = _loaded_module("mlx_vlm.generate.ar"), _loaded_module("mlx_vlm.speculative.utils")
+    prefill = getattr(batch, "_speculative_prefill", None)
+    kind = type(prefill)
+    return (
+        base is getattr(batch_module, "PromptProcessingBatch", None)
+        and utils is not None
+        and _resolved_bindings(_CACHE_ONLY_STEP_CONTRACT, report=False) is not None
+        and len(batch.uids) == 1
+        and getattr(batch, "_right_pad_per_row", ()) is None
+        # The speculative seam's subclass keeps more only for an MTP tail (kwargs) or layer taps, both refused here.
+        and (kind is utils.SpeculativePrefill
+             or kind is batch_module.SpeculativePrefill and vars(kind).get("unsloth_upstream") is utils.SpeculativePrefill)
+        and prefill.kwargs == {}
+        and _live_tap_request() is None
+    )
 
 
 def _row_prefill_batch_class(base):
@@ -3057,7 +3116,7 @@ def _row_prefill_batch_class(base):
             guarded = _INT8_PREFILL_CHECKS.get() is True
             if guarded:
                 model = self.model
-                self.model = functools.partial(_checked_int8_prefill, model)
+                self.model = functools.partial(_checked_int8_prefill, model, _cache_only_step(self, base))
             self.prefill_step_size = step
             try:
                 processed = super().prompt_step()
@@ -3273,22 +3332,39 @@ def _install_row_prefill_batch(batch_module) -> None:
         public.PromptProcessingBatch = _row_prefill_batch_class(base)
 
 
-def _report_row_prefill(progress: dict, batches) -> None:
-    """Tell each watched row of ``batches`` (``RowPrefillBatch``) the chunks run since it was last told."""
+def _queued_row_prefill(progress: dict, generator, batches) -> tuple:
+    """``(batch, columns, uids, marker)`` per batch (mlx-vlm empties its uids as it turns to decode); told once the next
+    chunk is queued, the marker waits only for these batches' caches."""
+    if not progress:
+        return ()
+    batches = {id(batch): batch for batch in batches if batch is not None
+               and getattr(batch, "_unsloth_prefilled", 0) not in (0, getattr(batch, "_unsloth_reported", 0))
+               and any(uid in progress for uid in batch.uids)}
+    if not batches:
+        return ()
+    import mlx.core as mx
+    from .inference import _on_stream
+
+    with _on_stream(stream) if (stream := getattr(generator, "stream", None)) is not None else ExitStack():
+        marker = mx.zeros((1,))
+        mx.async_eval([entry.state for batch in batches.values() for entry in batch.prompt_cache], marker)
+    return tuple((batch, batch._unsloth_prefilled, list(batch.uids), marker) for batch in batches.values())
+
+
+def _report_row_prefill(progress: dict, queued) -> None:
+    """Tell each watched row of ``queued`` (from `_queued_row_prefill`) the chunks run since it was last told."""
     if not progress:
         return
-    for batch in {id(batch): batch for batch in batches if batch is not None}.values():
-        done = getattr(batch, "_unsloth_prefilled", 0)
+    for batch, done, uids, marker in queued:
         columns = getattr(batch, "_unsloth_columns", None)
-        if not done or columns is None or done == batch._unsloth_reported:
+        if columns is None or done == batch._unsloth_reported:
             continue
-        uids = [uid for uid in batch.uids if uid in progress]
+        uids = [uid for uid in uids if uid in progress]
         if not uids:
             continue
         batch._unsloth_reported = done
         import mlx.core as mx
-        # mlx-vlm only queued the chunk.
-        mx.eval([entry.state for entry in batch.prompt_cache])
+        mx.eval(marker)
         for uid in uids:
             if not progress[uid](done, columns, batch._unsloth_cached):
                 del progress[uid]
@@ -4008,11 +4084,12 @@ class _VLMBatchAdapter:
                     "mlx-vlm ended its event stream before every request "
                     "reported a finish reason."
                 )
-            # Told a step late, as a BatchStream row is, so no step's tokens wait on the chunk it queued.
-            _report_row_prefill(progress, prefilling)
             prompting = getattr(generator, "_prompt_batch", None) if progress else None
-            _, events = _next_vlm_batch(generator)
-            prefilling = (prompting, getattr(generator, "_prompt_batch", None)) if progress else ()
+            try:
+                _, events = _next_vlm_batch(generator)
+            finally:
+                _report_row_prefill(progress, prefilling)
+            prefilling = _queued_row_prefill(progress, generator, (prompting, getattr(generator, "_prompt_batch", None)))
             prompting = None
             if not events:
                 if self._admission_stalled(generator):
@@ -4573,12 +4650,13 @@ class _VLMBatchSession:
                     "reported a finish reason."
                 )
             self._hand_back_rows()
-            # The last step's chunks: waiting there held back its tokens; nothing here ends before them.
-            self._report_prefill(*self._prefilling)
             prompting = getattr(self.generator, "_prompt_batch", None) if self._progress else None
-            _, events = self._cache_materializer.next()
-            # Held only to report (a finished prompt batch still owns its pre-merge cache).
-            self._prefilling = (prompting, getattr(self.generator, "_prompt_batch", None)) if self._progress else ()
+            try:
+                _, events = self._cache_materializer.next()
+            finally:
+                self._report_prefill(*self._prefilling)
+            self._prefilling = _queued_row_prefill(self._progress, self.generator,
+                                                   (prompting, getattr(self.generator, "_prompt_batch", None)))
             prompting = None
             if not events:
                 if self.adapter._admission_stalled(self.generator):
@@ -4590,8 +4668,8 @@ class _VLMBatchSession:
             self.usable = False
             raise
 
-    def _report_prefill(self, *batches) -> None:
-        _report_row_prefill(self._progress, batches)
+    def _report_prefill(self, *queued) -> None:
+        _report_row_prefill(self._progress, queued)
 
     def _schedule_prefill(self) -> None:
         """Run the prefill with the fewest prompt tokens left, queued rows included. Batches park

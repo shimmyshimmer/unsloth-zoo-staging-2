@@ -782,6 +782,13 @@ def test_fusion_preserves_outputs_parameters_and_native_class(native, dtype, dim
     assert clears == []  # the scope never clears the allocator other models share
 
 
+def test_inverse_route_permutation_matches_the_argsort_it_replaces():
+    for size, seed in ((64, 0), (2048 * 8, 1), (1000, 2)):
+        order = mx.argsort(mx.random.randint(0, 256, (size,), key = mx.random.key(seed)))
+        inverse = fusion._inverse_permutation(order)
+        assert inverse.dtype == order.dtype and mx.array_equal(inverse, mx.argsort(order)).item()
+
+
 def test_each_contract_resolution_gets_its_own_bindings():
     # one list shared between resolutions would vouch for helpers a cached fused class never captured
     first, second = fusion._moe_switch_specs(), fusion._moe_switch_specs()
@@ -1254,9 +1261,26 @@ def test_combine_kernel_reproduces_the_native_weighted_sum(dtype, top_k, width):
         scores = mx.softmax(mx.random.normal((1, tokens, top_k)) * 2, axis = -1).astype(dtype)
         y[..., 0] = -0.0
         inv_order = mx.random.permutation(tokens * top_k)
-        _identical(fusion._run_moe_combine(y, inv_order, scores), _native_combine(y, inv_order, scores))
+        routed = _native_combine(y, inv_order, scores)
+        shared = mx.random.normal(routed.shape).astype(dtype)
+        scale = mx.random.uniform(shape = (1, tokens, 1)).astype(dtype)
+        _identical(fusion._run_moe_combine(y, inv_order, scores, mx.zeros_like(shared), scale), routed)
+        _identical(fusion._run_moe_combine(y, inv_order, scores, shared, scale), routed + scale * shared)
     assert not fusion._moe_combine_verified(dtype, 1, width)  # one route is not summed, so its zero keeps its sign
     fusion._moe_combine_verified.cache_clear()
+
+
+def test_sorted_combine_leaves_broadcast_and_promoted_shared_terms_to_mlx():
+    x = mx.ones((1, 70, 64), mx.bfloat16)
+    inds = mx.zeros((1, 70, 8), mx.uint32)
+    scores = mx.ones(inds.shape, x.dtype)
+    scale = x[..., :1]
+    class Switch:
+        def sorted_experts(self, x, inds):
+            return mx.ones((inds.size, 1, 64), x.dtype), mx.arange(inds.size)
+    for shared, gate in ((x, scale[:, :1]), (x[:, :1], scale), (x, scale.astype(mx.float32)),
+                         (x.astype(mx.float32), scale), (x[..., :1], scale), (x, 1.0)):
+        assert fusion._fused_moe_combine(Switch(), x, inds, scores, shared, gate) is None
 
 
 @pytest.mark.parametrize("native", [vlm_qwen, lm_qwen])
