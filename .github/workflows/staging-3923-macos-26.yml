@@ -1,0 +1,63 @@
+name: "staging-3923 macos-26"
+on:
+  push:
+    branches: ["pr-3923-paired-ci"]
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      UNSLOTH_COMPILE_DISABLE: '1'
+      UNSLOTH_IS_PRESENT: '1'
+      UNSLOTH_ZOO_DISABLE_GPU_INIT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e . pytest pytest-asyncio pytest-timeout && python -m pip install --no-deps git+https://github.com/unslothai/unsloth && python -m pip install 'torch>=2.4.0,<2.16.0' timm
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: unslothai/unsloth-zoo
+          ref: eb7b0ccfa8c7d11f88bfa35485156972013a0176
+          path: baseline
+          persist-credentials: false
+      - name: Compare MLX tests on the same Apple Silicon runner
+        run: |
+          set -eu
+          for arm in baseline .; do
+            (
+              cd "$arm"
+              export PYTHONPATH="$PWD"
+              python -c 'import unsloth_zoo as z, pathlib as p; print(z.__file__); assert p.Path(z.__file__).resolve().is_relative_to(p.Path.cwd())'
+              python -m pytest tests/test_mlx_speculative.py -q --tb=short
+              result=0
+              python -m pytest tests/test_mlx_speculative_metal.py -q --tb=short -k 'qwen4 or fp_verify_rows or nvfp4_verify_rows or one_pass_over_the_kv_prefix or causal_chunk_rows or one_row_sdpa_bits_where_the_vector_kernel_changes or sized_tree_warmup_prices_and_settles_without_device_queries' --junitxml=metal.xml || result=$?
+              test "$result" -le 1
+            )
+          done
+          python - <<'PYEND'
+          from xml.etree import ElementTree as ET
+          def read(path):
+              tests=ET.parse(path).findall('.//testcase')
+              assert len(tests)>60 and not any(t.find('error') is not None for t in tests)
+              return {t.get('name'): ('fail' if t.find('failure') is not None else 'skip' if t.find('skipped') is not None else 'pass') for t in tests}
+          b,h=read('baseline/metal.xml'),read('metal.xml')
+          print('base,head',len(b),len(h),'changed',[(k,v,b.get(k)) for k,v in h.items() if b.get(k)!=v])
+          assert all(h.get(k)==v or h.get(k)=='pass' for k,v in b.items())
+          assert h['test_sized_tree_warmup_prices_and_settles_without_device_queries']=='pass'
+          assert h['test_load_warms_a_qwen4_drafters_sized_tree_widths']=='pass'
+          PYEND
