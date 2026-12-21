@@ -1,0 +1,41 @@
+name: "staging-3923 macos-26"
+on:
+  push:
+    branches: ["pr-3923-focused-ci"]
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      UNSLOTH_COMPILE_DISABLE: '1'
+      UNSLOTH_IS_PRESENT: '1'
+      UNSLOTH_ZOO_DISABLE_GPU_INIT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e . pytest pytest-asyncio pytest-timeout && python -m pip install --no-deps git+https://github.com/unslothai/unsloth && python -m pip install 'torch>=2.4.0,<2.16.0' timm
+      - name: Test sized tree pricing and device independence
+        run: |
+          python -m pytest tests/test_mlx_speculative.py -v --junitxml=controller.xml
+          python -m pytest tests/test_mlx_speculative_metal.py::test_sized_tree_warmup_prices_and_settles_without_device_queries tests/test_mlx_speculative_metal.py::test_load_warms_a_qwen4_drafters_sized_tree_widths -v -rs --junitxml=warm.xml
+          python - <<'PYEND'
+          from xml.etree import ElementTree as ET
+          for file,name in [('controller','test_sized_tree_sampling_compares_timed_trees_against_plain'),('warm','test_sized_tree_warmup_prices_and_settles_without_device_queries')]:
+              node=ET.parse(file+'.xml').find(f'.//testcase[@name="{name}"]')
+              assert node is not None and node.find('skipped') is None
+          PYEND
