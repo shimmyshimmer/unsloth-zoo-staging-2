@@ -109,12 +109,18 @@ def patch_gemma4_grpo_hidden_states():
         _cache = kwargs.pop("cache", None)
         if past_key_values is None:
             past_key_values = _cache
-        # Inject mm_token_type_ids=0 for text-only SFT.
-        if mm_token_type_ids is None and self.training:
-            _ids = input_ids if input_ids is not None else inputs_embeds
-            if _ids is not None:
+        # 26B and 31B let the tokens of one image see each other through these marks (0 text, 1 image, 2 video).
+        # Transformers reads them from the start of the sequence, so with a cache the marks of this chunk alone would be misplaced.
+        _has_vision = past_key_values is None and (pixel_values is not None or pixel_values_videos is not None)
+        if mm_token_type_ids is None and (self.training or _has_vision):
+            if input_ids is not None:
+                mm_token_type_ids = torch.zeros_like(input_ids)
+                if _has_vision:
+                    mm_token_type_ids.masked_fill_(input_ids == self.config.image_token_id, 1)
+                    mm_token_type_ids.masked_fill_(input_ids == self.config.video_token_id, 2)
+            elif inputs_embeds is not None and not _has_vision:
                 mm_token_type_ids = torch.zeros(
-                    _ids.shape[:2], dtype=torch.long, device=_ids.device,
+                    inputs_embeds.shape[:2], dtype=torch.long, device=inputs_embeds.device,
                 )
 
         # Drop stale mm_token_type_ids during KV-cache generation.
