@@ -1,0 +1,51 @@
+name: "staging 4263 base vs head"
+on:
+  pull_request:
+concurrency:
+  group: basehead-4263-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  ab:
+    name: "${{ matrix.arm }} tf${{ matrix.tf }}"
+    runs-on: macos-15
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [base, head]
+        tf: ["5.27.1", "4.57.6"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: unslothai/unsloth-zoo
+          ref: ${{ matrix.arm == 'base' && 'c68175022a4e5d878e1e9801562910ddaea4b9ef' || '463c9c7e9be5743075bd37191c63274c88575d80' }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install -q --upgrade pip
+          pip install -q "torch>=2.4.0,<2.17.0"
+          pip install -q -e .[mlx] pytest==9.0.3 timm
+      - run: |
+          if [ "${{ matrix.tf }}" = "4.57.6" ]; then
+            pip install -q --no-deps transformers==4.57.6
+            pip install -q "huggingface_hub>=0.34,<1.0" "tokenizers>=0.22,<=0.23.0" || true
+          else
+            pip install -q transformers==5.27.1
+          fi
+          pip list 2>/dev/null | grep -i -E '^(transformers|mlx|mlx-lm|mlx-vlm|mlx-metal|huggingface|tokenizers|torch) '
+          python -c "import transformers, unsloth_zoo.mlx.trainer as t; print('ARM', transformers.__version__, t.__file__, hasattr(t.MLXTrainer, '_limit_buffer_cache'))"
+      - run: |
+          set +e
+          bad=0
+          for f in $(grep -rlE 'mlx\.trainer|mlx/trainer|mlx_trainer|_configure_memory_limits|cache_limit_gb' tests --include='test_*.py' | sort); do
+            echo "FILE $f"
+            python -m pytest "$f" -q -rfEs --tb=short -p no:cacheprovider 2>&1 | tail -150
+            rc=${PIPESTATUS[0]}
+            echo "RC $f $rc"
+            [ $rc -eq 0 ] || [ $rc -eq 5 ] || bad=1
+          done
+          exit $bad
