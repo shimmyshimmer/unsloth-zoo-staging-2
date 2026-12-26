@@ -1539,7 +1539,8 @@ def test_run_attempt_no_result_is_crashed(monkeypatch):
     assert kind_result == "crashed"
 
 
-def test_child_skips_gpu_init_env_set_before_spawn_and_restored(monkeypatch):
+def test_parent_never_carries_the_skip_gpu_init_flag(monkeypatch):
+    """Studio imports unsloth_zoo in one thread while another starts a download: the flag would stub triton for good."""
     monkeypatch.delenv("UNSLOTH_ZOO_DISABLE_GPU_INIT", raising = False)
     rec: dict = {}
     monkeypatch.setattr(xf, "_CTX", _FakeCtx(rec, {"ok": True, "path": "/cache/x"}))
@@ -1549,8 +1550,29 @@ def test_child_skips_gpu_init_env_set_before_spawn_and_restored(monkeypatch):
         repo_type = "model", disable_xet = False, cancel_event = None,
         stall_timeout = 0.2, interval = 0.05, grace_period = 0.2, on_status = None,
     )
-    assert rec["skip_gpu_init"] == "1"
+    assert rec["skip_gpu_init"] is None
     assert "UNSLOTH_ZOO_DISABLE_GPU_INIT" not in os.environ
+
+
+def test_child_sets_the_skip_gpu_init_flag_for_itself(tmp_path):
+    code = """
+import os, queue, sys
+from unsloth_zoo_downloads import hf_xet_fallback as xf
+assert "UNSLOTH_ZOO_DISABLE_GPU_INIT" not in os.environ
+results = queue.Queue()
+xf._download_child_entry(
+    kind = "file", params = {"repo_id": "org/none", "filename": "a", "cache_dir": sys.argv[1]}, token = None,
+    repo_type = "model", disable_xet = False, result_queue = results,
+)
+assert not results.get(timeout = 5)["ok"]
+print(os.environ["UNSLOTH_ZOO_DISABLE_GPU_INIT"], "unsloth_zoo" in sys.modules)
+"""
+    env = {k: v for k, v in os.environ.items() if k != "UNSLOTH_ZOO_DISABLE_GPU_INIT"}
+    root = str(Path(xf.__file__).resolve().parents[1])
+    env.update(HF_HUB_OFFLINE = "1", PYTHONPATH = os.pathsep.join(filter(None, (root, env.get("PYTHONPATH")))))
+    out = subprocess.run([sys.executable, "-c", code, str(tmp_path)], env = env, capture_output = True, text = True)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert out.stdout.split() == ["1", "False"]
 
 
 def test_spawn_repoints_main_file_and_restores(monkeypatch):
