@@ -1554,25 +1554,43 @@ def test_parent_never_carries_the_skip_gpu_init_flag(monkeypatch):
     assert "UNSLOTH_ZOO_DISABLE_GPU_INIT" not in os.environ
 
 
-def test_child_sets_the_skip_gpu_init_flag_for_itself(tmp_path):
-    code = """
-import os, queue, sys
+def test_a_real_spawned_child_sets_the_skip_gpu_init_flag_for_itself(tmp_path):
+    """Spawn imports the entry's module and a main file first; neither may reach unsloth_zoo without the flag."""
+    flag = "UNSLOTH_ZOO_DISABLE_GPU_INIT"
+    hub, zoo = tmp_path / "huggingface_hub", tmp_path / "unsloth_zoo"
+    hub.mkdir()
+    zoo.mkdir()
+    (hub / "__init__.py").write_text("""
+import os, sys
+def hf_hub_download(*args, **kwargs):
+    early = "unsloth_zoo" in sys.modules
+    import unsloth_zoo
+    return f"{early} {unsloth_zoo.FLAG} {os.getpid()}"
+""", encoding = "utf-8")
+    (hub / "constants.py").write_text("HF_HUB_CACHE = ''\n", encoding = "utf-8")
+    (zoo / "__init__.py").write_text(f"import os\nFLAG = os.environ.get({flag!r})\n", encoding = "utf-8")
+    program = tmp_path / "program.py"
+    program.write_text("""
+import os, sys
+import unsloth_zoo
 from unsloth_zoo_downloads import hf_xet_fallback as xf
-assert "UNSLOTH_ZOO_DISABLE_GPU_INIT" not in os.environ
-results = queue.Queue()
-xf._download_child_entry(
-    kind = "file", params = {"repo_id": "org/none", "filename": "a", "cache_dir": sys.argv[1]}, token = None,
-    repo_type = "model", disable_xet = False, result_queue = results,
+kind, answer = xf._run_download_attempt(
+    "org/none", kind = "file", params = {"repo_id": "org/none", "filename": "a", "cache_dir": sys.argv[1]},
+    token = None, repo_type = "model", disable_xet = True, cancel_event = None,
+    stall_timeout = 60, interval = 0.05, grace_period = 1, on_status = None,
 )
-assert not results.get(timeout = 5)["ok"]
-print(os.environ["UNSLOTH_ZOO_DISABLE_GPU_INIT"], "unsloth_zoo" in sys.modules)
-"""
-    env = {k: v for k, v in os.environ.items() if k != "UNSLOTH_ZOO_DISABLE_GPU_INIT"}
+print(kind, answer, os.getpid(), unsloth_zoo.FLAG)
+""", encoding = "utf-8")
+    env = {k: v for k, v in os.environ.items() if k != flag}
     root = str(Path(xf.__file__).resolve().parents[1])
-    env.update(HF_HUB_OFFLINE = "1", PYTHONPATH = os.pathsep.join(filter(None, (root, env.get("PYTHONPATH")))))
-    out = subprocess.run([sys.executable, "-c", code, str(tmp_path)], env = env, capture_output = True, text = True)
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(tmp_path), root, env.get("PYTHONPATH"))))
+    out = subprocess.run(
+        [sys.executable, str(program), str(tmp_path / "cache")], env = env, capture_output = True, text = True, timeout = 120,
+    )
     assert out.returncode == 0, out.stderr[-2000:]
-    assert out.stdout.split() == ["1", "False"]
+    kind, early, child_flag, child_pid, parent_pid, parent_flag = out.stdout.split()
+    assert (kind, early, child_flag, parent_flag) == ("ok", "False", "1", "None"), out.stdout
+    assert child_pid != parent_pid
 
 
 def test_spawn_repoints_main_file_and_restores(monkeypatch):
