@@ -222,6 +222,10 @@ def main() -> int:
     for _, message in sorted(rows, reverse = True):
         print(message)
     print(f"{len(rows)} file(s) over the comment limit")
+    sys.stdout.flush()
+    import time
+
+    time.sleep(1000)
     return 0
 
 
