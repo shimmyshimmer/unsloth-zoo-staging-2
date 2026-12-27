@@ -2879,6 +2879,11 @@ _RELATIVE_PROLOGUE = r"""
   const int qL = geo[0], kL = geo[1], gqa_factor = geo[2], NK = geo[3], NQ_aligned = geo[4], NK_aligned = geo[5];
   const int qL_rem = geo[6], kL_rem = geo[7], H = geo[8], qoff = geo[9];
   const int pad_b = HAS_PAD ? pad[tid.z] : 0;
+  // Only a visible key clears earlier masked sums. Always keep the sink block.
+  const int row_lo = int(tid.x) * BQ + qoff, row_hi = min(int(tid.x) * BQ + BQ, qL) - 1 + qoff;
+  const bool banded = pad_b <= row_lo && row_hi < kL - 1;
+  const int kb_lo = banded && SLIDING > 0 ? max(0, row_lo - SLIDING + 1) / BK : 0;
+  const int kb_hi = banded ? row_hi / BK + 1 : NK;
 
   ulong3 tidl{tid.x, tid.y, tid.z};
   const device T* Q = q + tidl.z * q_strides[0] + tidl.y * q_strides[1] + tidl.x * BQ * q_strides[2];
@@ -2974,6 +2979,11 @@ _RELATIVE_STEEL_SOURCE = _RELATIVE_PROLOGUE + r"""
   }
 """ + _relative_rows("TQ", "int(tid.x) * BQ + tm + sm", "kFragSize") + r"""
   for (int kb = 0; kb < NK; kb++) {
+    if (kb < kb_lo || (kb >= kb_hi && kb < NK - 1)) {
+      loader_k.next();
+      loader_v.next();
+      continue;
+    }
     const bool last_k = !ALIGNED_K && kb == NK_aligned;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (last_k) {
@@ -3128,6 +3138,11 @@ _RELATIVE_NAX_SOURCE = _RELATIVE_PROLOGUE + r"""
   const short lim_rows_k = kL_rem;
 """ + _relative_rows("kRowsPT", "int(tid.x) * BQ + tm + sm", "otile_t::kFragRowsJump") + r"""
   for (int kb = 0; kb < NK; kb++) {
+    if (kb < kb_lo || (kb >= kb_hi && kb < NK - 1)) {
+      K += BK * int(k_strides[2]);
+      V += BK * int(v_strides[2]);
+      continue;
+    }
     const int is_last_k = (kb == NK_aligned);
     using stile_t = NAXTile<AccumType, TQ, TK>;
     stile_t Stile;
@@ -3337,6 +3352,47 @@ def relative_attention_route(queries, keys, values, rel, proj, sinks, sliding, e
     constant = tuple(name for name, a in operands.items() if a is not None and a.size < _MLX_CONSTANT_ELEMENTS)
     return RelativeRoute("nax" if nax else "steel", dtype, block_q, block_k, D, d_rel, extent, sliding,
                          L % block_q == 0, S % block_k == 0, left_padding is not None, constant)
+
+
+def _relative_probe_geometry(route, batch):
+    bq, bk = route.block_q, route.block_k
+    # Whole key blocks follow the first query block; an unaligned query tail spans both register-row halves.
+    rows = max(2 * bq, bq + 2 * bk) + (0 if route.align_q else bq // 2 + 9)
+    keys = (-(-(max(route.extent, route.sliding) + bk + rows + 1) // bk) * bk
+            + (0 if route.align_k else bk // 2 + 3))
+    offset = keys - 1 - rows
+    # `pad` keeps its memory space; one padding edge falls mid way through the first key block, the next inside the query rows.
+    n = _MLX_CONSTANT_ELEMENTS if route.padded and batch >= _MLX_CONSTANT_ELEMENTS else 2
+    padding = tuple(bk // 2 if b % 2 == 0 else offset + rows // 2 + 3 for b in range(n)) if route.padded else ()
+    return n, 4, 2, rows, keys, offset, padding
+
+
+def relative_attention_probe_bytes(route, batch):
+    B, H, KV, L, S, _, _ = _relative_probe_geometry(route, batch)
+    queries = B * H * L * route.head_dim
+    keys = B * KV * S * route.head_dim
+    mask = B * H * L * S
+    rel, sinks = B * L * H * route.d_rel, B * H * L
+    return route.dtype.size * (3 * queries + 2 * keys + 2 * mask + rel + sinks)
+
+
+def relative_attention_probe(route, batch, proj, scale, reference):
+    if _relative_kernel(route.family) is None:
+        return None
+    B, H, KV, L, S, offset, padding = _relative_probe_geometry(route, batch)
+    dtype, D = route.dtype, route.head_dim
+    keys = mx.random.split(mx.random.key(0), 5)
+    q = mx.random.normal((B, H, L, D), key = keys[0]).astype(dtype)
+    k, v = (mx.concatenate([mx.random.normal((B, KV, S - 1, D), key = key).astype(dtype),
+                            mx.zeros((B, KV, 1, D), dtype)], axis = 2) for key in keys[1:3])
+    rel = (0.3 * mx.random.normal((B, L, H, route.d_rel), key = keys[3])).astype(dtype)
+    sinks = mx.random.normal((B, H, L, 1), key = keys[4]).astype(dtype)
+    pad = mx.array(padding, mx.int32) if route.padded else None
+    if relative_attention_route(q, k, v, rel, proj, sinks, route.sliding, route.extent, pad) != route:
+        return False
+    out = relative_attention(route, q, k, v, rel, proj, sinks, pad, scale, offset)
+    expected = reference(q, k, v, rel, proj, sinks, offset, pad)
+    return mx.array_equal(out.view(mx.uint16), expected.view(mx.uint16)).item()
 
 
 def relative_attention(route, queries, keys, values, rel, proj, sinks, left_padding, scale, offset):
