@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import textwrap
+from importlib.machinery import PathFinder
 
 import pytest
 
@@ -33,7 +34,8 @@ _PRELUDE = textwrap.dedent(
 
 
 def _child(body):
-    pytest.importorskip("triton")
+    if PathFinder.find_spec("triton") is None:
+        pytest.skip("The child needs an installed Triton, not the MLX stub")
     env = {k: v for k, v in os.environ.items() if k != "FLA_DISABLE_TENSOR_CACHE"}
     env["CUDA_VISIBLE_DEVICES"] = ""
     out = subprocess.run(
@@ -70,6 +72,30 @@ def test_tensor_cache_sees_in_place_edits_and_skips_inference_tensors():
     assert res["first"] == res["again"] == [0, 64, 128]
     assert res["edited"] == [0, 32, 128], res
     assert res["calls"] == 4, res
+
+
+def test_chunk_o_fp16_score_range():
+    errors = _child(
+        """
+        from fla.ops.common import chunk_o as C
+
+        for kernel in (C.chunk_fwd_kernel_o, C.chunk_bwd_kernel_dqkwg):
+            kernel.fn.configs = kernel.fn.configs[-1:]
+        h = torch.full((1, 1, 1, 64, 64), 1 / 64, dtype=torch.float16)
+        errors = {}
+        for x, scale in ((32, 0.125), (24, 2.0)):
+            big = torch.full((1, 3, 1, 64), x, dtype=torch.float16)
+            small = torch.full_like(big, 0.125)
+            o = C.chunk_fwd_o(big, big, small, h, scale=scale)
+            dq, dk, _, _ = C.chunk_bwd_dqkwg(small, small, big, big, h, h, scale=scale)
+            local = torch.arange(1, 4) * (64 * x * x * scale * 0.125)
+            for name, got, ref in (("o", o, local + x * scale), ("dq", dq, local + x * scale),
+                                   ("dk", dk, local.flip(0) + x)):
+                errors[f"{name}/{scale}"] = (got[0, :, 0] - ref.half()[:, None]).abs().max().item()
+        print("RESULT", json.dumps(errors))
+        """
+    )
+    assert all(error == 0 for error in errors.values()), errors
 
 
 def test_reverse_cumsum_has_no_cancellation_next_to_a_spike():
