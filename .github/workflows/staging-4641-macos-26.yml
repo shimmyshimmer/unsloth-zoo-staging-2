@@ -1,0 +1,79 @@
+name: "staging-4641 macos-26"
+on:
+  push:
+    branches: ["pr-4641-xplat-ci"]
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+  GIT_HTTP_LOW_SPEED_TIME: '60'
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      UNSLOTH_COMPILE_DISABLE: '1'
+      UNSLOTH_IS_PRESENT: '1'
+      UNSLOTH_ZOO_DISABLE_GPU_INIT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e . pytest pytest-asyncio pytest-timeout && python -m pip install --no-deps git+https://github.com/unslothai/unsloth && python -m pip install 'torch>=2.4.0,<2.17.0' timm
+      - name: Verify reuse fails on merge base and passes on head
+        run: |
+          set -eu
+          f=unsloth_zoo/mlx/attention.py
+          test "$(git hash-object "$f")" = 676e9232ab6336ee5560dfaa05a8281e90bbb50e
+          git apply -R - <<'PATCH'
+          diff --git a/unsloth_zoo/mlx/attention.py b/unsloth_zoo/mlx/attention.py
+          index ab6e5d46a..676e9232a 100644
+          --- a/unsloth_zoo/mlx/attention.py
+          +++ b/unsloth_zoo/mlx/attention.py
+          @@ -676,6 +676,11 @@ def _divisor(head_dim):
+               return mx.array([math.sqrt(head_dim)], dtype = mx.float32)
+ 
+ 
+          +@functools.lru_cache(maxsize = 128)
+          +def _select_dims(nb, length, extra):
+          +    return mx.array([nb, length, extra], dtype = mx.int32)
+          +
+          +
+           _SELECT_MAX_HEADS = 31  # MLX col_reduce_small uses 8 partial accumulators for H < 32; H >= 32 switches to col_reduce_looped
+ 
+ 
+          @@ -692,7 +697,7 @@ def select_blocks(scores, complete, topk, head_dim, own = None):
+               threads = _select_threads()
+               out, _ = (_select_kernel() if own is None else _select_kernel(True))(
+                   inputs = [scores, mx.contiguous(complete.astype(mx.int32)), _divisor(head_dim),
+          -                  mx.array([nb, L, extra], dtype = mx.int32), *([] if own is None else [own])],
+          +                  _select_dims(nb, L, extra), *([] if own is None else [own])],
+                   template = [("H", H), ("TOPK", topk), ("TG", threads)],
+                   grid = (threads, B * L, 1), threadgroup = (threads, 1, 1),
+                   output_shapes = [(B, L, topk), (B * L, max(nb + extra, 1))], output_dtypes = [mx.int32, mx.uint32],
+          PATCH
+          test "$(git hash-object "$f")" = ab6e5d46ada6cf2fe8e7c2e7c7d6b2c251580f83
+          node=tests/test_mlx_attention_metal.py::test_qsa_block_selection_reuses_dimensions_across_layers
+          rc=0
+          python -m pytest -v --tb=short "$node" > base.txt 2>&1 || rc=$?
+          cat base.txt
+          test "$rc" = 1
+          grep -F 'assert dims[0] is dims[2]' base.txt
+          git restore -- "$f"
+          test "$(git hash-object "$f")" = 676e9232ab6336ee5560dfaa05a8281e90bbb50e
+          python -m pytest -v --tb=short "$node" > head.txt
+          cat head.txt
+          grep -F "$node PASSED" head.txt
+      - run: rc=0; ran=0; rm -f pytest_out.txt; r=0; python -m pytest tests/test_mlx_attention_metal.py -q --tb=short --continue-on-collection-errors -k 'not llama_cpp_load_progress_live and not TestTransformersIntrospection and not TestGpuAutoSelection and not TestPreSpawnGpuResolution and not TestPerGpuFitGuardAllCounts and not test_returns_cuda_when_cuda_available and not test_calls_cuda_cache_when_cuda' >> pytest_out.txt 2>&1 || r=$?; if [ "$r" != "5" ]; then ran=1; if [ "$r" -gt "$rc" ]; then rc=$r; fi; fi; if [ "$ran" = "0" ]; then rc=5; fi; cat pytest_out.txt; tot=$(grep -cE "^(FAILED|ERROR) " pytest_out.txt) || tot=0; dep=$(grep -cE "^(FAILED|ERROR) .* ((ModuleNotFoundError|ImportError). No module named .(torch|unsloth_zoo|transformers).|ImportError. Unsloth. (torch|unsloth_zoo|transformers) not found. Please install .*)$" pytest_out.txt) || dep=0; bare=$(awk '/^_+ ERROR collecting [^ ]+ _+$/ {cur=$4; next} /^(=|_)+ / {cur=""} cur != "" && /((ModuleNotFoundError|ImportError). No module named .(torch|unsloth_zoo|transformers).|ImportError. Unsloth. (torch|unsloth_zoo|transformers) not found)/ {ok[cur]=1} /^ERROR [^ ]+$/ && ($2 in ok) {n++} END {print n+0}' pytest_out.txt) || bare=0; dep=$((dep + bare)); if [ "$rc" = "5" ]; then echo "no tests ran (deps absent on this runner)"; rc=0; fi; if [ "$rc" = "2" ] && grep -qE "No module named .(torch|unsloth_zoo|transformers).|Unsloth. (torch|unsloth_zoo|transformers) not found" pytest_out.txt && { [ "$tot" = "0" ] || [ "$tot" = "$dep" ]; }; then echo "collection needs a dep this runner does not ship"; rc=0; fi; if [ "$rc" = "1" ] && [ "$tot" -gt 0 ] && [ "$tot" = "$dep" ]; then echo "only tests needing a dep this runner does not ship failed"; rc=0; fi; exit "$rc"
